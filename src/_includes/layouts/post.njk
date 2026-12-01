@@ -1,0 +1,9 @@
+---
+layout: layouts/base.njk
+---
+<article>
+  <h1>{{ title }}</h1>
+  <p><time datetime="{{ page.date | isoDate }}">{{ page.date | isoDate }}</time></p>
+  {{ content | safe }}
+</article>
+<p><a href="/">&larr; All posts</a></p>

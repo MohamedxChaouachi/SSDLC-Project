@@ -1,0 +1,149 @@
+name: audit-log
+
+on:
+  issues:
+    types: [opened, labeled, closed]
+  pull_request:
+    types: [opened, closed]
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    workflows: [agent, review, ci, deploy]
+    types: [completed]
+  deployment_status:
+
+permissions: {}
+
+# One writer at a time. queue: max keeps up to 100 waiting runs instead of
+# GitHub's default of replacing the single pending run, so bursts of events
+# (for example a merge) are not dropped.
+concurrency:
+  group: audit-log
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # The only job in the repository that can write. It only pushes to the
+      # audit-log branch.
+      contents: write
+    steps:
+      - name: Build the audit entry
+        env:
+          # Used only to look up a deployment's commit message. Never logged.
+          GH_TOKEN: ${{ github.token }}
+          ENTRY_FILE: ${{ runner.temp }}/audit-entry.json
+        run: |
+          set -euo pipefail
+
+          # For deployments, the ticket is found in the deployed commit's message.
+          commit_message=""
+          if [ "$GITHUB_EVENT_NAME" = "deployment_status" ]; then
+            sha=$(jq -r '.deployment.sha' "$GITHUB_EVENT_PATH")
+            commit_message=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq '.commit.message' || true)
+          fi
+
+          # Only selected, non-secret fields are copied from the event payload.
+          # Untrusted text (titles, bodies, messages) is only used to find the
+          # ticket number and is never written to the log.
+          jq -c \
+            --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg event "$GITHUB_EVENT_NAME" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg repo_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --arg audit_run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --arg commit_message "$commit_message" \
+            '
+            def closes: (. // "") | first(capture("(?i)\\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\\s+#(?<n>[0-9]+)") | .n | tonumber);
+            def branch: (. // "") | first(capture("agent/issue-(?<n>[0-9]+)") | .n | tonumber);
+            def first_or_null(f): ([f] | first) // null;
+            def pr_ticket: first_or_null((.pull_request.body | closes), (.pull_request.head.ref | branch));
+
+            . as $e
+            | (if $event == "issues" then $e.issue.number
+               elif $event == "pull_request" or $event == "pull_request_review" then ($e | pr_ticket)
+               elif $event == "workflow_run" then first_or_null(
+                   ($e.workflow_run.head_branch | branch),
+                   ($e.workflow_run.display_title // "" | first(capture("^agent: issue #(?<n>[0-9]+)") | .n | tonumber)),
+                   ($e.workflow_run.head_commit.message | branch),
+                   ($e.workflow_run.head_commit.message | closes))
+               elif $event == "deployment_status" then first_or_null(
+                   ($commit_message | branch), ($commit_message | closes))
+               else null end) as $ticket
+            | {
+                timestamp: $ts,
+                actor: ($e.sender.login // $actor),
+                event: $event,
+                action: ($e.action // null),
+                ticket: $ticket,
+                links: ({
+                  issue: (if $event == "issues" then $e.issue.html_url
+                          elif $ticket != null then "\($repo_url)/issues/\($ticket)"
+                          else null end),
+                  pr: ($e.pull_request.html_url
+                       // ($e.workflow_run.pull_requests[0].number | if . then "\($repo_url)/pull/\(.)" else null end)),
+                  review: ($e.review.html_url // null),
+                  run: ($e.workflow_run.html_url // $e.deployment_status.log_url // $e.deployment_status.target_url // null),
+                  audit_run: $audit_run
+                } | with_entries(select(.value != null))),
+                details: ({
+                  label: ($e.label.name // null),
+                  merged: $e.pull_request.merged,
+                  review_state: ($e.review.state // null),
+                  workflow: ($e.workflow_run.name // null),
+                  workflow_event: ($e.workflow_run.event // null),
+                  conclusion: ($e.workflow_run.conclusion // null),
+                  run_actor: ($e.workflow_run.actor.login // null),
+                  environment: ($e.deployment.environment // null),
+                  deployment_state: ($e.deployment_status.state // null),
+                  sha: ($e.workflow_run.head_sha // $e.deployment.sha // $e.pull_request.head.sha // null)
+                } | with_entries(select(.value != null)))
+              }
+            ' "$GITHUB_EVENT_PATH" > "$ENTRY_FILE"
+
+          cat "$ENTRY_FILE"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Append to audit/audit-log.jsonl on the audit-log branch
+        env:
+          ENTRY_FILE: ${{ runner.temp }}/audit-entry.json
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3 4 5; do
+            if git ls-remote --exit-code --heads origin audit-log > /dev/null; then
+              git fetch --no-tags --depth=1 origin audit-log
+              git checkout --quiet --force -B audit-log FETCH_HEAD
+            else
+              # First entry ever: start the branch with no history from main.
+              git checkout --quiet --force --orphan "audit-log-new-${attempt}"
+              git rm -r --quiet --cached --ignore-unmatch .
+              git clean -fdxq
+            fi
+
+            mkdir -p audit
+            cat "$ENTRY_FILE" >> audit/audit-log.jsonl
+            git add audit/audit-log.jsonl
+            git commit --quiet -m "audit: ${GITHUB_EVENT_NAME} (run ${GITHUB_RUN_ID})"
+
+            if git push --quiet origin HEAD:refs/heads/audit-log; then
+              echo "Audit entry written on attempt ${attempt}."
+              exit 0
+            fi
+
+            # Someone else pushed first: refetch the branch and re-append.
+            echo "Push rejected (attempt ${attempt}), retrying."
+            sleep $(( attempt * 2 + RANDOM % 5 ))
+          done
+
+          echo "Could not write the audit entry after 5 attempts." >&2
+          exit 1

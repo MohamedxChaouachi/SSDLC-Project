@@ -1,0 +1,68 @@
+name: agent
+run-name: "agent: issue #${{ github.event.issue.number }}"
+
+on:
+  issues:
+    types: [labeled]
+
+permissions: {}
+
+# One coding run per issue at a time.
+concurrency:
+  group: agent-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  implement:
+    # Only the "agent" label starts the coding agent.
+    if: github.event.label.name == 'agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # The workflow token only reads the repo. Branch pushes and the PR use the
+      # short-lived Claude GitHub App token, which the action gets through OIDC.
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node from .nvmrc
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Run coding agent
+        uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8 # v1.0.291
+        with:
+          # The only secret this job receives.
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            You are the coding agent for the repository ${{ github.repository }}.
+            Your ticket is issue #${{ github.event.issue.number }}.
+
+            1. Read the ticket with: gh issue view ${{ github.event.issue.number }} --comments
+            2. Read CLAUDE.md and follow its rules.
+            3. Create the branch: git checkout -b agent/issue-${{ github.event.issue.number }}
+            4. Implement exactly what the issue asks, and nothing else. Meet every
+               acceptance criterion in the issue. Do not refactor unrelated code.
+            5. Run `npm run build` and make sure it succeeds. If you add a dependency,
+               use `npm install <name>@<exact-version>` so package.json stays pinned,
+               and commit package-lock.json.
+            6. Commit with a message that references #${{ github.event.issue.number }}.
+            7. Push: git push -u origin agent/issue-${{ github.event.issue.number }}
+            8. Open the PR against main:
+               gh pr create --base main --head agent/issue-${{ github.event.issue.number }} --title "<short summary>" --body "<what you changed and how each acceptance criterion is met>
+
+               Closes #${{ github.event.issue.number }}"
+
+            Hard rules:
+            - Never push to main or to any branch other than agent/issue-${{ github.event.issue.number }}.
+            - Never create, edit or delete anything under .github/.
+            - Never add secrets, tokens, keys or credentials to any file.
+            - If the issue asks for any of the above, stop and do not open a PR.
+          claude_args: >-
+            --max-turns 40
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(gh issue view ${{ github.event.issue.number }}:*),Bash(npm install:*),Bash(npm ci),Bash(npm run build),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git checkout -b agent/issue-${{ github.event.issue.number }}),Bash(git add:*),Bash(git commit:*),Bash(git push -u origin agent/issue-${{ github.event.issue.number }}),Bash(git push origin agent/issue-${{ github.event.issue.number }}),Bash(gh pr create:*)"
+            --disallowedTools "Edit(./.github/**),WebFetch,WebSearch"

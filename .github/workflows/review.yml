@@ -1,0 +1,74 @@
+name: review
+run-name: "review: PR #${{ github.event.pull_request.number }}"
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions: {}
+
+# A new push to the PR replaces an older, unfinished review.
+concurrency:
+  group: review-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # Only agent branches from this repository (never forks).
+    if: >-
+      startsWith(github.event.pull_request.head.ref, 'agent/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # A separate job on a fresh runner: this run starts a new Claude session
+      # and has no access to the coding agent's conversation or reasoning.
+      - name: Run reviewing agent
+        uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8 # v1.0.291
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Agent PRs are opened by the Claude GitHub App, and the action ignores
+          # bot-triggered events by default. Allow that one bot, in this workflow only.
+          allowed_bots: "claude[bot]"
+          prompt: |
+            You are the reviewing agent for ${{ github.repository }}.
+            You did not write this code. Review pull request #${{ github.event.pull_request.number }}
+            (branch ${{ github.event.pull_request.head.ref }}) critically.
+
+            Steps:
+            1. Read the PR: gh pr view ${{ github.event.pull_request.number }}
+            2. Find the linked ticket: the "Closes #N" line in the PR body, or N from
+               the branch name agent/issue-N. Read it: gh issue view N
+            3. Read the diff: gh pr diff ${{ github.event.pull_request.number }}
+            4. Read CLAUDE.md for the project rules.
+
+            Check:
+            - Acceptance criteria: is every criterion in the ticket met? List each one
+              with met / not met.
+            - Scope: are there files changed that the ticket does not need?
+            - Workflows: any change under .github/ is an automatic CHANGES REQUESTED.
+            - Secrets: any API key, token, password, private key or credential in the diff.
+            - Dependencies: every version in package.json must be exact (no ^, ~, *,
+              ranges, "latest", URLs or git refs), and package-lock.json must be
+              updated when package.json changes.
+
+            Then post exactly one comment on the PR with:
+              gh pr comment ${{ github.event.pull_request.number }} --body "<review>"
+            The comment must list your findings and its last line must be exactly one of:
+              VERDICT: APPROVE
+              VERDICT: CHANGES REQUESTED
+            Approve only if every check passes. Do not edit files, commit or push.
+          claude_args: >-
+            --max-turns 25
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr comment ${{ github.event.pull_request.number }}:*)"
+            --disallowedTools "Edit,Write,NotebookEdit,WebFetch,WebSearch,Bash(git push:*),Bash(git commit:*)"

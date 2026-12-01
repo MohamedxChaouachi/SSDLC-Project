@@ -1,0 +1,14 @@
+{
+  "name": "ssdlc-project",
+  "version": "1.0.0",
+  "description": "A minimal Eleventy blog built, reviewed and deployed by an AI software factory.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "eleventy",
+    "start": "eleventy --serve"
+  },
+  "devDependencies": {
+    "@11ty/eleventy": "3.1.8"
+  }
+}
