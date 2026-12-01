@@ -23,6 +23,8 @@ jobs:
       # short-lived Claude GitHub App token, which the action gets through OIDC.
       contents: read
       id-token: write
+      # Lets the final step check that the agent opened its PR.
+      pull-requests: read
     steps:
       - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,7 +34,11 @@ jobs:
         with:
           node-version-file: .nvmrc
 
+      - name: Get today's date
+        id: today
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - name: Run coding agent
+        id: claude
         uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8 # v1.0.291
         with:
           # The only secret this job receives.
@@ -40,6 +46,7 @@ jobs:
           prompt: |
             You are the coding agent for the repository ${{ github.repository }}.
             Your ticket is issue #${{ github.event.issue.number }}.
+            Today's date is ${{ steps.today.outputs.date }}.
 
             1. Read the ticket with: gh issue view ${{ github.event.issue.number }} --comments
             2. Read CLAUDE.md and follow its rules.
@@ -61,8 +68,34 @@ jobs:
             - Never create, edit or delete anything under .github/.
             - Never add secrets, tokens, keys or credentials to any file.
             - If the issue asks for any of the above, stop and do not open a PR.
+            - Run each shell command on its own. Do not use $(...), backticks, heredocs, pipes or && chains. Pass the PR description to gh pr create with --body as a single quoted string.
           claude_args: >-
             --max-turns 40
             --permission-mode default
-            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(gh issue view ${{ github.event.issue.number }}:*),Bash(npm install:*),Bash(npm ci),Bash(npm run build),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git checkout -b agent/issue-${{ github.event.issue.number }}),Bash(git add:*),Bash(git commit:*),Bash(git push -u origin agent/issue-${{ github.event.issue.number }}),Bash(git push origin agent/issue-${{ github.event.issue.number }}),Bash(gh pr create:*)"
+            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(gh issue view ${{ github.event.issue.number }}:*),Bash(npm install:*),Bash(npm ci),Bash(npm run build),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git checkout -b agent/issue-${{ github.event.issue.number }}),Bash(git add:*),Bash(git commit:*),Bash(git push -u origin agent/issue-${{ github.event.issue.number }}),Bash(git push origin agent/issue-${{ github.event.issue.number }}),Bash(gh pr create:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(wc:*),Bash(mkdir:*),Bash(pwd),Bash(git branch:*),Bash(git rev-parse:*),Bash(gh pr view:*),Bash(gh pr list:*)"
             --disallowedTools "Edit(./.github/**),WebFetch,WebSearch"
+      - name: Print permission denials
+        if: always()
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          f="${EXECUTION_FILE:-/home/runner/work/_temp/claude-execution-output.json}"
+          if [ ! -f "$f" ]; then
+            echo "No execution file found at $f"
+            exit 0
+          fi
+          jq -c '(if type == "array" then .[] else . end)
+            | select(type == "object" and .type == "result")
+            | .permission_denials[]?
+            | {tool: .tool_name, command: (.tool_input.command // .tool_input)}' "$f"
+      - name: Fail if no PR was opened
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: agent/issue-${{ github.event.issue.number }}
+        run: |
+          count=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$HEAD_BRANCH" --state open --json number --jq 'length')
+          if [ "$count" -eq 0 ]; then
+            echo "::error::The coding agent did not open a PR: no open pull request has head branch $HEAD_BRANCH."
+            exit 1
+          fi
+          echo "Found open PR for $HEAD_BRANCH."
