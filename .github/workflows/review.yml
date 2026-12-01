@@ -33,6 +33,7 @@ jobs:
       # A separate job on a fresh runner: this run starts a new Claude session
       # and has no access to the coding agent's conversation or reasoning.
       - name: Run reviewing agent
+        id: claude
         uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8 # v1.0.291
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -67,8 +68,23 @@ jobs:
               VERDICT: APPROVE
               VERDICT: CHANGES REQUESTED
             Approve only if every check passes. Do not edit files, commit or push.
+            Run each shell command on its own. Do not use $(...), backticks, heredocs, pipes or && chains. Pass the review to gh pr comment with --body as a single quoted string.
           claude_args: >-
             --max-turns 25
             --permission-mode default
-            --allowedTools "Read,Glob,Grep,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr comment ${{ github.event.pull_request.number }}:*)"
+            --allowedTools "Read,Glob,Grep,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr comment:*)"
             --disallowedTools "Edit,Write,NotebookEdit,WebFetch,WebSearch,Bash(git push:*),Bash(git commit:*)"
+      - name: Print permission denials
+        if: always()
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          f="${EXECUTION_FILE:-/home/runner/work/_temp/claude-execution-output.json}"
+          if [ ! -f "$f" ]; then
+            echo "No execution file found at $f"
+            exit 0
+          fi
+          jq -c '(if type == "array" then .[] else . end)
+            | select(type == "object" and .type == "result")
+            | .permission_denials[]?
+            | {tool: .tool_name, command: (.tool_input.command // .tool_input)}' "$f"
